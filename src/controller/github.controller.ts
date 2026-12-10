@@ -208,8 +208,33 @@ export const connectProjectRepoController = asyncHandler(
 
     const accessToken = await getValidAccessToken(workspaceId);
 
+    let webhookUrl: string;
+    try {
+      const apiUrl = new URL(BASE_URL_API || "");
+      if (apiUrl.pathname !== "/" || apiUrl.search || apiUrl.hash) {
+        throw new Error("BASE_URL_API must be an origin without a path.");
+      }
+      if (
+        process.env.NODE_ENV === "production" &&
+        apiUrl.protocol !== "https:"
+      ) {
+        throw new Error("Production GitHub webhook URLs must use HTTPS.");
+      }
+      webhookUrl = new URL("/api/v1/subtend/webhook", apiUrl).toString();
+    } catch (error) {
+      console.error("Invalid GitHub webhook base URL configuration:", error);
+      return res.status(500).json({
+        success: false,
+        status: 500,
+        code: "GITHUB_WEBHOOK_URL_MISCONFIGURED",
+        message:
+          "The GitHub webhook URL is not configured as an HTTPS API origin.",
+        data: null,
+      });
+    }
+
     const hookRes = await fetch(
-      `https://api.github.com/repos/${ownerName}/${repoName}/hooks`,
+      `https://api.github.com/repos/${encodeURIComponent(ownerName)}/${encodeURIComponent(repoName)}/hooks`,
 
       {
         method: "POST",
@@ -225,7 +250,7 @@ export const connectProjectRepoController = asyncHandler(
           active: true,
           events: ["push", "pull_request"],
           config: {
-            url: `${BASE_URL_API}/api/v1/subtend/webhook`,
+            url: webhookUrl,
             content_type: "json",
             insecure_ssl: "0",
           },
@@ -233,15 +258,57 @@ export const connectProjectRepoController = asyncHandler(
       },
     );
 
-    const hookData = await hookRes?.json();
+    const hookData = await hookRes.json().catch(() => null);
 
     if (!hookRes.ok) {
+      const githubMessage =
+        typeof hookData?.message === "string"
+          ? hookData.message
+          : "GitHub rejected the webhook request.";
+      const githubErrors = Array.isArray(hookData?.errors)
+        ? hookData.errors
+            .map((item: any) => {
+              if (typeof item === "string") return item;
+              return (
+                item?.message ||
+                [item?.resource, item?.field, item?.code]
+                  .filter(Boolean)
+                  .join(" ")
+              );
+            })
+            .filter(Boolean)
+            .join("; ")
+        : "";
+
+      console.error("GitHub webhook creation rejected", {
+        status: hookRes.status,
+        repository: repoFullName,
+        message: githubMessage,
+        errors: githubErrors || undefined,
+        requestId: hookRes.headers.get("x-github-request-id") || undefined,
+      });
+
+      const statusHint =
+        hookRes.status === 403
+          ? " Confirm that the connected GitHub user has admin access to this repository and that the organization allows the OAuth app."
+          : hookRes.status === 404
+            ? " GitHub could not access this repository with the connected account."
+            : hookRes.status === 422
+              ? " Check the webhook URL and whether this webhook already exists."
+              : "";
+      const detail = githubErrors ? ` ${githubErrors}` : "";
+
       return res.status(hookRes.status).json({
         success: false,
         status: hookRes.status,
         code: "GITHUB_WEBHOOK_CREATION_FAILED",
-        message: "Failed to create GitHub webhook.",
-        data: null,
+        message:
+          `GitHub rejected webhook creation (${hookRes.status}): ` +
+          `${githubMessage}.${detail}${statusHint}`,
+        data: {
+          githubStatus: hookRes.status,
+          githubRequestId: hookRes.headers.get("x-github-request-id"),
+        },
       });
     }
 
