@@ -233,40 +233,101 @@ export const connectProjectRepoController = asyncHandler(
       });
     }
 
-    const hookRes = await fetch(
-      `https://api.github.com/repos/${encodeURIComponent(ownerName)}/${encodeURIComponent(repoName)}/hooks`,
-
-      {
-        method: "POST",
-        headers: {
-          Accept: "application/vnd.github+json",
-          Authorization: `Bearer ${accessToken}`,
-          "X-GitHub-Api-Version": "2026-03-10",
-          "Content-Type": "application/json",
+    const hooksUrl =
+      `https://api.github.com/repos/${encodeURIComponent(ownerName)}/` +
+      `${encodeURIComponent(repoName)}/hooks`;
+    const githubHeaders = {
+      Accept: "application/vnd.github+json",
+      Authorization: `Bearer ${accessToken}`,
+      "X-GitHub-Api-Version": "2026-03-10",
+      "Content-Type": "application/json",
+    };
+    const hookRes = await fetch(hooksUrl, {
+      method: "POST",
+      headers: githubHeaders,
+      body: JSON.stringify({
+        name: "web",
+        active: true,
+        events: ["push", "pull_request"],
+        config: {
+          url: webhookUrl,
+          content_type: "json",
+          insecure_ssl: "0",
         },
+      }),
+    });
 
-        body: JSON.stringify({
-          name: "web",
-          active: true,
-          events: ["push", "pull_request"],
-          config: {
-            url: webhookUrl,
-            content_type: "json",
-            insecure_ssl: "0",
-          },
-        }),
-      },
-    );
+    let hookData = await hookRes.json().catch(() => null);
+    let failureResponse = hookRes;
+    let failureData = hookData;
+    let reusedExistingHook = false;
 
-    const hookData = await hookRes.json().catch(() => null);
+    const createErrorText = `${hookData?.message ?? ""} ${JSON.stringify(hookData?.errors ?? "")}`;
+    if (
+      !hookRes.ok &&
+      hookRes.status === 422 &&
+      /hook already exists/i.test(createErrorText)
+    ) {
+      const existingHooksRes = await fetch(`${hooksUrl}?per_page=100`, {
+        headers: githubHeaders,
+      });
 
-    if (!hookRes.ok) {
+      if (existingHooksRes.ok) {
+        const existingHooks = await existingHooksRes.json().catch(() => []);
+        const existingHook = Array.isArray(existingHooks)
+          ? existingHooks.find(
+              (hook: any) => hook?.config?.url === webhookUrl,
+            )
+          : null;
+
+        if (existingHook?.id) {
+          const requiredEvents = ["push", "pull_request"];
+          const currentEvents: string[] = existingHook.events ?? [];
+          const missingEvents = requiredEvents.filter(
+            (event) => !currentEvents.includes(event),
+          );
+
+          if (!existingHook.active || missingEvents.length > 0) {
+            const updateBody: { active: boolean; add_events?: string[] } = {
+              active: true,
+            };
+            if (missingEvents.length > 0) {
+              updateBody.add_events = missingEvents;
+            }
+
+            const updateRes = await fetch(
+              `${hooksUrl}/${existingHook.id}`,
+              {
+                method: "PATCH",
+                headers: githubHeaders,
+                body: JSON.stringify(updateBody),
+              },
+            );
+            const updateData = await updateRes.json().catch(() => null);
+
+            if (updateRes.ok) {
+              hookData = updateData;
+              reusedExistingHook = true;
+            } else {
+              failureResponse = updateRes;
+              failureData = updateData;
+            }
+          } else {
+            hookData = existingHook;
+            reusedExistingHook = true;
+          }
+        }
+      }
+    }
+
+    if (!hookRes.ok && !reusedExistingHook) {
+      const githubResponseData = failureData ?? hookData;
       const githubMessage =
-        typeof hookData?.message === "string"
-          ? hookData.message
+        typeof githubResponseData?.message === "string"
+          ? githubResponseData.message
           : "GitHub rejected the webhook request.";
-      const githubErrors = Array.isArray(hookData?.errors)
-        ? hookData.errors
+      const githubErrors = Array.isArray(githubResponseData?.errors)
+        ? githubResponseData.errors
             .map((item: any) => {
               if (typeof item === "string") return item;
               return (
@@ -281,33 +342,34 @@ export const connectProjectRepoController = asyncHandler(
         : "";
 
       console.error("GitHub webhook creation rejected", {
-        status: hookRes.status,
+        status: failureResponse.status,
         repository: repoFullName,
         message: githubMessage,
         errors: githubErrors || undefined,
-        requestId: hookRes.headers.get("x-github-request-id") || undefined,
+        requestId:
+          failureResponse.headers.get("x-github-request-id") || undefined,
       });
 
       const statusHint =
-        hookRes.status === 403
+        failureResponse.status === 403
           ? " Confirm that the connected GitHub user has admin access to this repository and that the organization allows the OAuth app."
-          : hookRes.status === 404
+          : failureResponse.status === 404
             ? " GitHub could not access this repository with the connected account."
-            : hookRes.status === 422
+            : failureResponse.status === 422
               ? " Check the webhook URL and whether this webhook already exists."
               : "";
       const detail = githubErrors ? ` ${githubErrors}` : "";
 
-      return res.status(hookRes.status).json({
+      return res.status(failureResponse.status).json({
         success: false,
-        status: hookRes.status,
+        status: failureResponse.status,
         code: "GITHUB_WEBHOOK_CREATION_FAILED",
         message:
-          `GitHub rejected webhook creation (${hookRes.status}): ` +
+          `GitHub rejected webhook setup (${failureResponse.status}): ` +
           `${githubMessage}.${detail}${statusHint}`,
         data: {
-          githubStatus: hookRes.status,
-          githubRequestId: hookRes.headers.get("x-github-request-id"),
+          githubStatus: failureResponse.status,
+          githubRequestId: failureResponse.headers.get("x-github-request-id"),
         },
       });
     }
