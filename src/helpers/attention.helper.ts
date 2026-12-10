@@ -7,7 +7,7 @@ export const attentionCalculation = (issueData: any) => {
   const todoId = statusList?.find((status: any) => status?.isInitial)?.id;
 
   const inProgressId = statusList?.find(
-    (status: any) => status?.isInprogress,
+    (status: any) => status?.isInProgress,
   )?.id;
 
   const arr: any[] = [];
@@ -39,7 +39,8 @@ export const attentionCalculation = (issueData: any) => {
       const targetDateMs = new Date(issue.targetDate).getTime();
       const overdueMs = currentTime - targetDateMs;
 
-      if (overdueMs > SEVEN_DAYS) {
+      if (!Number.isFinite(targetDateMs)) {
+      } else if (overdueMs > SEVEN_DAYS) {
         score += 30;
         attentionReason.checkDue = { overdue: "OVERDUE", by: "7 days" };
       } else if (overdueMs > THREE_DAYS) {
@@ -48,6 +49,12 @@ export const attentionCalculation = (issueData: any) => {
       } else if (overdueMs > ONE_DAY) {
         score += 10;
         attentionReason.checkDue = { overdue: "OVERDUE", by: "1 day" };
+      } else if (overdueMs >= 0) {
+        score += 10;
+        attentionReason.checkDue = { overdue: "OVERDUE", by: "today" };
+      } else if (targetDateMs - currentTime <= THREE_DAYS) {
+        score += 10;
+        attentionReason.checkDue = { dueDay: "DUE_DAY", by: "3 days" };
       }
     }
 
@@ -73,7 +80,7 @@ export const attentionCalculation = (issueData: any) => {
   };
 
   for (const issue of issueList) {
-    if (issue?.statusId === blockedId) {
+    if (issue?.statusId === blockedId && blockedId) {
       const { score, attentionReason } = calculateSignals(issue, 40);
 
       arr.push({
@@ -88,7 +95,7 @@ export const attentionCalculation = (issueData: any) => {
       continue;
     }
 
-    if (issue?.statusId === todoId) {
+    if (issue?.statusId === todoId && todoId) {
       const { score, attentionReason } = calculateSignals(issue);
 
       if (score > 0) {
@@ -102,7 +109,7 @@ export const attentionCalculation = (issueData: any) => {
       continue;
     }
 
-    if (issue?.statusId === inProgressId) {
+    if (issue?.statusId === inProgressId && inProgressId) {
       const { score, attentionReason } = calculateSignals(issue);
 
       if (score > 0) {

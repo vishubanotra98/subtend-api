@@ -4,6 +4,7 @@ import { prisma } from "../lib/prisma.js";
 import { activityLogger } from "../utils/activityHandler.js";
 import { ActivityAction } from "../constants/constant.js";
 import { broadcastToWorkspace } from "../services/socket.service.js";
+import { isWorkspaceMember } from "../helpers/workspaceAccess.helper.js";
 
 export const fetchIssuesController = asyncHandler(
   async (req: Request, res: Response, next: NextFunction) => {
@@ -18,8 +19,25 @@ export const fetchIssuesController = asyncHandler(
       });
     }
 
+    if (!(await isWorkspaceMember(req.userId, workspaceId))) {
+      return res.status(403).json({
+        success: false,
+        status: 403,
+        code: "WORKSPACE_ACCESS_DENIED",
+        message: "You do not have access to this workspace.",
+      });
+    }
+
     const issues = await prisma.issue.findMany({
-      where: { project: { team: { workspaceId } } },
+      where: {
+        deletedAt: null,
+        project: {
+          is: {
+            deletedAt: null,
+            team: { is: { workspaceId, deletedAt: null } },
+          },
+        },
+      },
       orderBy: { createdAt: "desc" },
     });
 
@@ -78,6 +96,15 @@ export const createIssueController = asyncHandler(
         code: "UNAUTHORIZED",
         message: "Authentication is required.",
         data: null,
+      });
+    }
+
+    if (!(await isWorkspaceMember(currentUser, workspaceId))) {
+      return res.status(403).json({
+        success: false,
+        status: 403,
+        code: "WORKSPACE_ACCESS_DENIED",
+        message: "You do not have access to this workspace.",
       });
     }
 
@@ -185,6 +212,15 @@ export const createIssueController = asyncHandler(
         code: "ASSIGNEE_NOT_FOUND",
         message: "Assignee not found.",
         data: null,
+      });
+    }
+
+    if (!(await isWorkspaceMember(assigneeId, workspaceId))) {
+      return res.status(400).json({
+        success: false,
+        status: 400,
+        code: "INVALID_ASSIGNEE",
+        message: "Assignee must be a member of this workspace.",
       });
     }
 
@@ -331,6 +367,51 @@ export const editIssueController = asyncHandler(
       });
     }
 
+    const issueProject = await prisma.project.findFirst({
+      where: {
+        id: projectId,
+        teamId,
+        deletedAt: null,
+        team: { is: { workspaceId, deletedAt: null } },
+      },
+      select: { id: true },
+    });
+    if (!issueProject || oldIssue.projectId !== projectId) {
+      return res.status(404).json({
+        success: false,
+        status: 404,
+        code: "ISSUE_CONTEXT_NOT_FOUND",
+        message: "Issue does not belong to this project.",
+      });
+    }
+    if (!(await isWorkspaceMember(currentUser, workspaceId))) {
+      return res.status(403).json({
+        success: false,
+        status: 403,
+        code: "WORKSPACE_ACCESS_DENIED",
+        message: "You do not have access to this workspace.",
+      });
+    }
+    if (assigneeId && !(await isWorkspaceMember(assigneeId, workspaceId))) {
+      return res.status(400).json({
+        success: false,
+        status: 400,
+        code: "INVALID_ASSIGNEE",
+        message: "Assignee must be a member of this workspace.",
+      });
+    }
+    if (
+      statusId &&
+      !(await prisma.status.findFirst({ where: { id: statusId, workspaceId } }))
+    ) {
+      return res.status(400).json({
+        success: false,
+        status: 400,
+        code: "INVALID_STATUS",
+        message: "Status must belong to this workspace.",
+      });
+    }
+
     const updatedIssue = await prisma.issue.update({
       where: {
         id: issueId,
@@ -341,7 +422,7 @@ export const editIssueController = asyncHandler(
         description,
         priority,
         statusId,
-        assigneeId,
+        assigneeId: assigneeId || null,
         projectId,
         targetDate,
         blockedReason,
@@ -629,6 +710,32 @@ export const deleteIssueController = asyncHandler(
       });
     }
 
+    const issueContext = await prisma.project.findFirst({
+      where: {
+        id: projectId,
+        teamId,
+        deletedAt: null,
+        team: { is: { workspaceId, deletedAt: null } },
+      },
+      select: { id: true },
+    });
+    if (!issueContext || issue.projectId !== projectId) {
+      return res.status(404).json({
+        success: false,
+        status: 404,
+        code: "ISSUE_CONTEXT_NOT_FOUND",
+        message: "Issue does not belong to this project.",
+      });
+    }
+    if (!(await isWorkspaceMember(currentUser, workspaceId))) {
+      return res.status(403).json({
+        success: false,
+        status: 403,
+        code: "WORKSPACE_ACCESS_DENIED",
+        message: "You do not have access to this workspace.",
+      });
+    }
+
     const [actor, team, project, status, assignee] = await Promise.all([
       prisma.user.findUnique({
         where: {
@@ -738,6 +845,27 @@ export const fetchIssueByProjectController = asyncHandler(
         status: 400,
         code: "MISSING_FIELDS",
         message: "Project id is required",
+      });
+    }
+
+    const project = await prisma.project.findUnique({
+      where: { id: projectId, deletedAt: null, team: { deletedAt: null } },
+      select: { team: { select: { workspaceId: true } } },
+    });
+    if (!project) {
+      return res.status(404).json({
+        success: false,
+        status: 404,
+        code: "PROJECT_NOT_FOUND",
+        message: "Project not found.",
+      });
+    }
+    if (!(await isWorkspaceMember(req.userId, project.team.workspaceId))) {
+      return res.status(403).json({
+        success: false,
+        status: 403,
+        code: "WORKSPACE_ACCESS_DENIED",
+        message: "You do not have access to this workspace.",
       });
     }
 
@@ -896,6 +1024,36 @@ export const moveCardController = asyncHandler(
         status: 404,
         code: "ISSUE_NOT_FOUND",
         message: "Issue not found.",
+      });
+    }
+
+    const [membership, issueContext, targetStatus] = await Promise.all([
+      isWorkspaceMember(currentUser, workspaceId),
+      prisma.project.findFirst({
+        where: {
+          id: issue.projectId ?? "",
+          teamId,
+          deletedAt: null,
+          team: { is: { workspaceId, deletedAt: null } },
+        },
+        select: { id: true },
+      }),
+      prisma.status.findFirst({ where: { id: targetId, workspaceId } }),
+    ]);
+    if (!membership) {
+      return res.status(403).json({
+        success: false,
+        status: 403,
+        code: "WORKSPACE_ACCESS_DENIED",
+        message: "You do not have access to this workspace.",
+      });
+    }
+    if (!issueContext || !targetStatus || issue.deletedAt) {
+      return res.status(400).json({
+        success: false,
+        status: 400,
+        code: "INVALID_ISSUE_MOVE",
+        message: "Issue or target status does not belong to this workspace.",
       });
     }
 
