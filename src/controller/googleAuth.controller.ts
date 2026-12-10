@@ -1,20 +1,47 @@
 import { Request, Response, NextFunction } from "express";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { prisma } from "../lib/prisma.js";
-import { issueTokens } from "../helpers/cookie.helper.js";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { cookieOptions, issueTokens } from "../helpers/cookie.helper.js";
 
 const GOOGLE_ISSUER = "https://accounts.google.com";
+const GOOGLE_STATE_COOKIE = "google_oauth_state";
+
+const clientUrl = () => process.env.BASE_URL_CLIENT?.replace(/\/$/, "");
+
+const redirectOAuthError = (res: Response, code: string) => {
+  const baseUrl = clientUrl();
+  if (!baseUrl) {
+    return res.status(500).json({
+      success: false,
+      status: 500,
+      code: "GOOGLE_OAUTH_NOT_CONFIGURED",
+      message: "Google sign-in is not configured.",
+    });
+  }
+
+  return res.redirect(
+    `${baseUrl}/sign-in?google_error=${encodeURIComponent(code)}`,
+  );
+};
 
 // step 1 - redirecting user to google
 export const googleLoginController = asyncHandler(
   async (req: Request, res: Response, next: NextFunction) => {
+    const { AUTH_GOOGLE_ID, GOOGLE_REDIRECT_URI } = process.env;
+    if (!AUTH_GOOGLE_ID || !GOOGLE_REDIRECT_URI || !clientUrl()) {
+      return redirectOAuthError(res, "not_configured");
+    }
+
+    const state = randomBytes(32).toString("hex");
+    res.cookie(GOOGLE_STATE_COOKIE, state, cookieOptions(10 * 60 * 1000));
+
     const params = new URLSearchParams({
-      client_id: process.env.AUTH_GOOGLE_ID!,
-      redirect_uri: process.env.GOOGLE_REDIRECT_URI!,
+      client_id: AUTH_GOOGLE_ID,
+      redirect_uri: GOOGLE_REDIRECT_URI,
       response_type: "code",
       scope: "openid email profile",
-      access_type: "offline",
-      prompt: "consent",
+      state,
     });
 
     return res.redirect(
@@ -26,15 +53,41 @@ export const googleLoginController = asyncHandler(
 // step 2 - google redirects back with code
 export const googleCallbackController = asyncHandler(
   async (req: Request, res: Response, next: NextFunction) => {
-    const { code } = req.query;
+    const { code, state, error } = req.query;
+    const expectedState = req.cookies?.[GOOGLE_STATE_COOKIE];
+    res.clearCookie(GOOGLE_STATE_COOKIE, cookieOptions(0));
 
-    if (!code) {
-      return res.status(400).json({
-        success: false,
-        status: 400,
-        code: "NO_AUTH_CODE",
-        message: "No authorization code provided.",
-      });
+    if (error) {
+      return redirectOAuthError(res, "cancelled");
+    }
+
+    const receivedState = typeof state === "string" ? state : "";
+    const receivedStateBuffer = Buffer.from(receivedState);
+    const expectedStateBuffer = Buffer.from(
+      typeof expectedState === "string" ? expectedState : "",
+    );
+    const stateMatches =
+      typeof expectedState === "string" &&
+      receivedStateBuffer.length === expectedStateBuffer.length &&
+      timingSafeEqual(receivedStateBuffer, expectedStateBuffer);
+
+    if (!stateMatches) {
+      return redirectOAuthError(res, "invalid_state");
+    }
+
+    if (typeof code !== "string" || !code) {
+      return redirectOAuthError(res, "missing_code");
+    }
+
+    const { AUTH_GOOGLE_ID, AUTH_GOOGLE_SECRET, GOOGLE_REDIRECT_URI } =
+      process.env;
+    if (
+      !AUTH_GOOGLE_ID ||
+      !AUTH_GOOGLE_SECRET ||
+      !GOOGLE_REDIRECT_URI ||
+      !clientUrl()
+    ) {
+      return redirectOAuthError(res, "not_configured");
     }
 
     // exchange code for Google access token
@@ -42,23 +95,18 @@ export const googleCallbackController = asyncHandler(
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
-        code: code as string,
-        client_id: process.env.AUTH_GOOGLE_ID!,
-        client_secret: process.env.AUTH_GOOGLE_SECRET!,
-        redirect_uri: process.env.GOOGLE_REDIRECT_URI!,
+        code,
+        client_id: AUTH_GOOGLE_ID,
+        client_secret: AUTH_GOOGLE_SECRET,
+        redirect_uri: GOOGLE_REDIRECT_URI,
         grant_type: "authorization_code",
       }),
     });
 
     const tokenData = await tokenRes.json();
 
-    if (!tokenData.access_token) {
-      return res.status(401).json({
-        success: false,
-        status: 401,
-        code: "GOOGLE_AUTH_FAILED",
-        message: "Failed to authenticate with Google.",
-      });
+    if (!tokenRes.ok || !tokenData.access_token) {
+      return redirectOAuthError(res, "token_exchange_failed");
     }
 
     // fetch user profile
@@ -71,14 +119,16 @@ export const googleCallbackController = asyncHandler(
 
     const profile = await profileRes.json();
 
-    if (!profile.sub || !profile.email) {
-      return res.status(401).json({
-        success: false,
-        status: 401,
-        code: "GOOGLE_PROFILE_FAILED",
-        message: "Failed to fetch Google profile.",
-      });
+    if (
+      !profileRes.ok ||
+      !profile.sub ||
+      !profile.email ||
+      profile.email_verified !== true
+    ) {
+      return redirectOAuthError(res, "verified_email_required");
     }
+
+    const email = String(profile.email).trim().toLowerCase();
 
     const existingCredential = await prisma.federatedCredential.findUnique({
       where: {
@@ -93,8 +143,8 @@ export const googleCallbackController = asyncHandler(
     let user;
 
     if (!existingCredential) {
-      const existingUser = await prisma.user.findUnique({
-        where: { email: profile.email },
+      const existingUser = await prisma.user.findFirst({
+        where: { email: { equals: email, mode: "insensitive" } },
       });
 
       if (existingUser) {
@@ -118,7 +168,7 @@ export const googleCallbackController = asyncHandler(
           data: {
             firstName: profile.given_name ?? null,
             lastName: profile.family_name ?? null,
-            email: profile.email,
+            email,
             image: profile.picture ?? null,
             emailVerified: true,
             password: null,
@@ -135,17 +185,13 @@ export const googleCallbackController = asyncHandler(
       user = existingCredential.user;
     }
 
-    if (!user) {
-      return res.status(500).json({
-        success: false,
-        status: 500,
-        code: "USER_FETCH_FAILED",
-        message: "Something went wrong.",
-      });
+    if (!user?.email) {
+      return redirectOAuthError(res, "account_unavailable");
     }
 
-    await issueTokens(res, user.id, user.email!);
-
-    return res.redirect(`${process.env.BASE_URL_CLIENT}`);
+    const baseUrl = clientUrl();
+    if (!baseUrl) return redirectOAuthError(res, "not_configured");
+    await issueTokens(res, user.id, user.email);
+    return res.redirect(baseUrl);
   },
 );

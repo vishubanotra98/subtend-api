@@ -6,9 +6,14 @@ import {
 } from "../helpers/passwordHashing.js";
 import { prisma } from "../lib/prisma.js";
 import { signInSchema, userSchema } from "../lib/schema.js";
+import { randomInt } from "node:crypto";
 import jwt, { JwtPayload } from "jsonwebtoken";
 import { EMAIL_JOBS, REFRESH_TOKEN_SECRET } from "../constants/constant.js";
-import { cookieOptions, issueTokens } from "../helpers/cookie.helper.js";
+import {
+  cookieOptions,
+  issueAccessToken,
+  issueTokens,
+} from "../helpers/cookie.helper.js";
 import { emailQueue } from "../queue/email.queue.js";
 
 const isProduction = process.env.NODE_ENV === "production";
@@ -20,9 +25,7 @@ export const signUpController = asyncHandler(
 
     const hashedPassword = await passwordHash(validatedData?.password);
 
-    const verificationToken = Math.floor(
-      100000 + Math.random() * 999999,
-    ).toString();
+    const verificationToken = randomInt(100000, 1000000).toString();
     const tokenExpiryDate = new Date(Date.now() + 15 * 60 * 1000); //15 min
 
     if (token) {
@@ -71,8 +74,9 @@ export const signUpController = asyncHandler(
         data: { email: user.email, invited: true, workspaceId },
       });
     } else {
+      const email = validatedData.email.trim().toLowerCase();
       const existingUser = await prisma.user.findFirst({
-        where: { email: validatedData.email },
+        where: { email: { equals: email, mode: "insensitive" } },
       });
 
       if (existingUser?.emailVerified) {
@@ -80,30 +84,34 @@ export const signUpController = asyncHandler(
           success: false,
           status: 409,
           code: "USER_ALREADY_EXISTS",
-          message: "User with this email already exists.",
+          message:
+            "An account already exists for this email. Please sign in instead.",
         });
       } else {
-        await prisma.user.upsert({
-          where: { email: validatedData.email },
-          update: {
-            password: hashedPassword,
-            verificationToken: verificationToken.trim(),
-            tokenExpiry: tokenExpiryDate,
-          },
-          create: {
-            firstName: validatedData.firstName,
-            lastName: validatedData.lastName,
-            email: validatedData.email,
-            password: hashedPassword,
-            tokenExpiry: tokenExpiryDate,
-            emailVerified: false,
-            verificationToken: verificationToken,
-          },
-        });
+        const pendingUserData = {
+          firstName: validatedData.firstName,
+          lastName: validatedData.lastName,
+          email,
+          password: hashedPassword,
+          tokenExpiry: tokenExpiryDate,
+          emailVerified: false,
+          verificationToken,
+        };
+
+        if (existingUser) {
+          await prisma.user.update({
+            where: { id: existingUser.id },
+            data: pendingUserData,
+          });
+        } else {
+          await prisma.user.create({
+            data: pendingUserData,
+          });
+        }
 
         const data = {
           firstName: validatedData.firstName,
-          email: validatedData.email,
+          email,
           verificationToken,
         };
 
@@ -114,7 +122,7 @@ export const signUpController = asyncHandler(
           status: 200,
           code: "OTP_SENT",
           message: "OTP sent to the registered email.",
-          data: { email: validatedData.email },
+          data: { email },
         });
       }
     }
@@ -126,8 +134,8 @@ export const signInController = asyncHandler(
     const { email, password } = req.body;
     const validatedData = signInSchema.parse({ email, password });
 
-    const user = await prisma?.user?.findUnique({
-      where: { email },
+    const user = await prisma?.user?.findFirst({
+      where: { email: { equals: email.trim(), mode: "insensitive" } },
     });
 
     if (!user) {
@@ -139,7 +147,16 @@ export const signInController = asyncHandler(
       });
     }
 
-    const hashedPassword = user?.password as string;
+    if (!user.password) {
+      return res.status(401).json({
+        success: false,
+        status: 401,
+        code: "PASSWORD_AUTH_NOT_ENABLED",
+        message: "This account uses Google sign-in. Continue with Google.",
+      });
+    }
+
+    const hashedPassword = user.password;
     const checkPassword = await decryptHashedPassowrd(
       validatedData?.password,
       hashedPassword,
@@ -245,25 +262,44 @@ export const refresh = asyncHandler(
       });
     }
 
-    const userData = jwt.verify(
-      refresh_token,
-      REFRESH_TOKEN_SECRET,
-    ) as JwtPayload;
+    let userData: JwtPayload;
+    try {
+      const decoded = jwt.verify(refresh_token, REFRESH_TOKEN_SECRET);
+      if (typeof decoded !== "object" || !decoded.user_id || !decoded.email) {
+        throw new Error("Invalid refresh token payload");
+      }
+      userData = decoded;
+    } catch {
+      res.clearCookie("access_token", cookieOptions(0));
+      res.clearCookie("refresh_token", cookieOptions(0));
+      return res.status(401).json({
+        success: false,
+        status: 401,
+        code: "INVALID_REFRESH_TOKEN",
+        message: "Your session has expired. Please sign in again.",
+      });
+    }
 
     const tokenPresent = await prisma.refreshToken.findFirst({
       where: { token: refresh_token, userId: userData?.user_id },
     });
 
-    if (!tokenPresent || tokenPresent.token !== refresh_token) {
-      return res.status(410).json({
+    if (
+      !tokenPresent ||
+      tokenPresent.token !== refresh_token ||
+      tokenPresent.expiresAt <= new Date()
+    ) {
+      res.clearCookie("access_token", cookieOptions(0));
+      res.clearCookie("refresh_token", cookieOptions(0));
+      return res.status(401).json({
         success: false,
-        status: 410,
+        status: 401,
         code: "INVALID_REFRESH_TOKEN",
-        message: "Refresh token is no longer valid.",
+        message: "Your session has expired. Please sign in again.",
       });
     }
 
-    await issueTokens(res, userData.user_id, userData.email);
+    issueAccessToken(res, userData.user_id, userData.email);
 
     return res.status(200).json({
       success: true,

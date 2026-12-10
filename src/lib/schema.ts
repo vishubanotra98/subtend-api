@@ -31,7 +31,7 @@ export const userSchema = z.object({
 
 export const signInSchema = z.object({
   email: z.string().email("E-mail must be a valid mail."),
-  password: z.string(),
+  password: z.string().min(1, "Password is required."),
 });
 
 export const registerUserWithConfirmSchema = userSchema
