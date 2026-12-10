@@ -4,6 +4,156 @@ import { prisma } from "../lib/prisma.js";
 import { getValidAccessToken } from "../utils/getValidAccessToken.js";
 import { BASE_URL_API } from "../constants/constant.js";
 
+const GITHUB_API_VERSION = "2026-03-10";
+const REQUIRED_WEBHOOK_EVENTS = ["push", "pull_request"];
+
+type GitHubHook = {
+  id?: number | string;
+  active?: boolean;
+  events?: string[];
+  config?: { url?: string };
+};
+type GitHubResponse = Awaited<ReturnType<typeof fetch>>;
+
+type WebhookResult =
+  | { ok: true; hook: GitHubHook }
+  | { ok: false; status: number; message: string; requestId: string | null };
+
+const readJson = (response: GitHubResponse) =>
+  response.json().catch(() => null);
+
+const getWebhookUrl = () => {
+  const apiUrl = new URL(BASE_URL_API || "");
+  if (
+    apiUrl.pathname !== "/" ||
+    apiUrl.search ||
+    apiUrl.hash ||
+    (process.env.NODE_ENV === "production" && apiUrl.protocol !== "https:")
+  ) {
+    throw new Error("BASE_URL_API must be an HTTPS API origin.");
+  }
+  return new URL("/api/v1/subtend/webhook", apiUrl).toString();
+};
+
+const describeWebhookFailure = (
+  response: GitHubResponse,
+  data: any,
+): WebhookResult => {
+  const errors = Array.isArray(data?.errors)
+    ? data.errors
+        .map((item: any) =>
+          typeof item === "string"
+            ? item
+            : item?.message ||
+              [item?.resource, item?.field, item?.code]
+                .filter(Boolean)
+                .join(" "),
+        )
+        .filter(Boolean)
+        .join("; ")
+    : "";
+  const githubMessage = data?.message || "GitHub rejected the webhook request.";
+  const hint =
+    response.status === 403
+      ? " Check repository admin access and organization OAuth restrictions."
+      : response.status === 404
+        ? " GitHub could not access this repository with the connected account."
+        : response.status === 422
+          ? " Check the webhook URL and existing repository hooks."
+          : "";
+
+  return {
+    ok: false,
+    status: response.status,
+    message:
+      `GitHub rejected webhook setup (${response.status}): ${githubMessage}.` +
+      `${errors ? ` ${errors}` : ""}${hint}`,
+    requestId: response.headers.get("x-github-request-id"),
+  };
+};
+
+const ensureGitHubWebhook = async (
+  ownerName: string,
+  repoName: string,
+  webhookUrl: string,
+  accessToken: string,
+): Promise<WebhookResult> => {
+  const hooksUrl =
+    `https://api.github.com/repos/${encodeURIComponent(ownerName)}/` +
+    `${encodeURIComponent(repoName)}/hooks`;
+  const headers = {
+    Accept: "application/vnd.github+json",
+    Authorization: `Bearer ${accessToken}`,
+    "X-GitHub-Api-Version": GITHUB_API_VERSION,
+    "Content-Type": "application/json",
+  };
+  const createResponse = await fetch(hooksUrl, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      name: "web",
+      active: true,
+      events: REQUIRED_WEBHOOK_EVENTS,
+      config: { url: webhookUrl, content_type: "json", insecure_ssl: "0" },
+    }),
+  });
+  const createData = await readJson(createResponse);
+
+  if (createResponse.ok) {
+    return createData?.id != null
+      ? { ok: true, hook: createData }
+      : {
+          ok: false,
+          status: 502,
+          message: "GitHub created the webhook but returned no webhook ID.",
+          requestId: createResponse.headers.get("x-github-request-id"),
+        };
+  }
+
+  const duplicateHook =
+    createResponse.status === 422 &&
+    /hook already exists/i.test(
+      `${createData?.message ?? ""} ${JSON.stringify(createData?.errors ?? "")}`,
+    );
+  if (!duplicateHook) {
+    return describeWebhookFailure(createResponse, createData);
+  }
+
+  const listResponse = await fetch(`${hooksUrl}?per_page=100`, { headers });
+  if (!listResponse.ok) {
+    return describeWebhookFailure(createResponse, createData);
+  }
+
+  const hooks = await readJson(listResponse);
+  const existingHook: GitHubHook | undefined = Array.isArray(hooks)
+    ? hooks.find((hook: GitHubHook) => hook.config?.url === webhookUrl)
+    : undefined;
+  if (!existingHook?.id) {
+    return describeWebhookFailure(createResponse, createData);
+  }
+
+  const missingEvents = REQUIRED_WEBHOOK_EVENTS.filter(
+    (event) => !existingHook.events?.includes(event),
+  );
+  if (!existingHook.active || missingEvents.length > 0) {
+    const updateResponse = await fetch(`${hooksUrl}/${existingHook.id}`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({
+        active: true,
+        ...(missingEvents.length > 0 ? { add_events: missingEvents } : {}),
+      }),
+    });
+    const updatedHook = await readJson(updateResponse);
+    if (!updateResponse.ok) {
+      return describeWebhookFailure(updateResponse, updatedHook);
+    }
+    return { ok: true, hook: updatedHook ?? existingHook };
+  }
+
+  return { ok: true, hook: existingHook };
+};
+
 export const fetchProjectRepoController = asyncHandler(
   async (req: Request, res: Response, next: NextFunction) => {
     const { projectId } = req.params;
@@ -210,17 +360,7 @@ export const connectProjectRepoController = asyncHandler(
 
     let webhookUrl: string;
     try {
-      const apiUrl = new URL(BASE_URL_API || "");
-      if (apiUrl.pathname !== "/" || apiUrl.search || apiUrl.hash) {
-        throw new Error("BASE_URL_API must be an origin without a path.");
-      }
-      if (
-        process.env.NODE_ENV === "production" &&
-        apiUrl.protocol !== "https:"
-      ) {
-        throw new Error("Production GitHub webhook URLs must use HTTPS.");
-      }
-      webhookUrl = new URL("/api/v1/subtend/webhook", apiUrl).toString();
+      webhookUrl = getWebhookUrl();
     } catch (error) {
       console.error("Invalid GitHub webhook base URL configuration:", error);
       return res.status(500).json({
@@ -233,148 +373,33 @@ export const connectProjectRepoController = asyncHandler(
       });
     }
 
-    const hooksUrl =
-      `https://api.github.com/repos/${encodeURIComponent(ownerName)}/` +
-      `${encodeURIComponent(repoName)}/hooks`;
-    const githubHeaders = {
-      Accept: "application/vnd.github+json",
-      Authorization: `Bearer ${accessToken}`,
-      "X-GitHub-Api-Version": "2026-03-10",
-      "Content-Type": "application/json",
-    };
-    const hookRes = await fetch(hooksUrl, {
-      method: "POST",
-      headers: githubHeaders,
-      body: JSON.stringify({
-        name: "web",
-        active: true,
-        events: ["push", "pull_request"],
-        config: {
-          url: webhookUrl,
-          content_type: "json",
-          insecure_ssl: "0",
-        },
-      }),
-    });
+    const webhookResult = await ensureGitHubWebhook(
+      ownerName,
+      repoName,
+      webhookUrl,
+      accessToken,
+    );
 
-    let hookData = await hookRes.json().catch(() => null);
-    let failureResponse = hookRes;
-    let failureData = hookData;
-    let reusedExistingHook = false;
-
-    const createErrorText = `${hookData?.message ?? ""} ${JSON.stringify(hookData?.errors ?? "")}`;
-    if (
-      !hookRes.ok &&
-      hookRes.status === 422 &&
-      /hook already exists/i.test(createErrorText)
-    ) {
-      const existingHooksRes = await fetch(`${hooksUrl}?per_page=100`, {
-        headers: githubHeaders,
-      });
-
-      if (existingHooksRes.ok) {
-        const existingHooks = await existingHooksRes.json().catch(() => []);
-        const existingHook = Array.isArray(existingHooks)
-          ? existingHooks.find(
-              (hook: any) => hook?.config?.url === webhookUrl,
-            )
-          : null;
-
-        if (existingHook?.id) {
-          const requiredEvents = ["push", "pull_request"];
-          const currentEvents: string[] = existingHook.events ?? [];
-          const missingEvents = requiredEvents.filter(
-            (event) => !currentEvents.includes(event),
-          );
-
-          if (!existingHook.active || missingEvents.length > 0) {
-            const updateBody: { active: boolean; add_events?: string[] } = {
-              active: true,
-            };
-            if (missingEvents.length > 0) {
-              updateBody.add_events = missingEvents;
-            }
-
-            const updateRes = await fetch(
-              `${hooksUrl}/${existingHook.id}`,
-              {
-                method: "PATCH",
-                headers: githubHeaders,
-                body: JSON.stringify(updateBody),
-              },
-            );
-            const updateData = await updateRes.json().catch(() => null);
-
-            if (updateRes.ok) {
-              hookData = updateData;
-              reusedExistingHook = true;
-            } else {
-              failureResponse = updateRes;
-              failureData = updateData;
-            }
-          } else {
-            hookData = existingHook;
-            reusedExistingHook = true;
-          }
-        }
-      }
-    }
-
-    if (!hookRes.ok && !reusedExistingHook) {
-      const githubResponseData = failureData ?? hookData;
-      const githubMessage =
-        typeof githubResponseData?.message === "string"
-          ? githubResponseData.message
-          : "GitHub rejected the webhook request.";
-      const githubErrors = Array.isArray(githubResponseData?.errors)
-        ? githubResponseData.errors
-            .map((item: any) => {
-              if (typeof item === "string") return item;
-              return (
-                item?.message ||
-                [item?.resource, item?.field, item?.code]
-                  .filter(Boolean)
-                  .join(" ")
-              );
-            })
-            .filter(Boolean)
-            .join("; ")
-        : "";
-
-      console.error("GitHub webhook creation rejected", {
-        status: failureResponse.status,
+    if (webhookResult.ok === false) {
+      console.error("GitHub webhook setup rejected", {
         repository: repoFullName,
-        message: githubMessage,
-        errors: githubErrors || undefined,
-        requestId:
-          failureResponse.headers.get("x-github-request-id") || undefined,
+        status: webhookResult.status,
+        requestId: webhookResult.requestId,
+        message: webhookResult.message,
       });
-
-      const statusHint =
-        failureResponse.status === 403
-          ? " Confirm that the connected GitHub user has admin access to this repository and that the organization allows the OAuth app."
-          : failureResponse.status === 404
-            ? " GitHub could not access this repository with the connected account."
-            : failureResponse.status === 422
-              ? " Check the webhook URL and whether this webhook already exists."
-              : "";
-      const detail = githubErrors ? ` ${githubErrors}` : "";
-
-      return res.status(failureResponse.status).json({
+      return res.status(webhookResult.status).json({
         success: false,
-        status: failureResponse.status,
+        status: webhookResult.status,
         code: "GITHUB_WEBHOOK_CREATION_FAILED",
-        message:
-          `GitHub rejected webhook setup (${failureResponse.status}): ` +
-          `${githubMessage}.${detail}${statusHint}`,
+        message: webhookResult.message,
         data: {
-          githubStatus: failureResponse.status,
-          githubRequestId: failureResponse.headers.get("x-github-request-id"),
+          githubStatus: webhookResult.status,
+          githubRequestId: webhookResult.requestId,
         },
       });
     }
 
-    if (hookData?.id === undefined || hookData?.id === null) {
+    if (webhookResult.hook.id == null) {
       return res.status(502).json({
         success: false,
         status: 502,
@@ -390,7 +415,7 @@ export const connectProjectRepoController = asyncHandler(
         githubIntegrationId: githubIntegration.id,
         repoFullName,
         repoId,
-        webhookId: String(hookData.id),
+        webhookId: String(webhookResult.hook.id),
       },
     });
 
