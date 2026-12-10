@@ -374,13 +374,23 @@ export const connectProjectRepoController = asyncHandler(
       });
     }
 
+    if (hookData?.id === undefined || hookData?.id === null) {
+      return res.status(502).json({
+        success: false,
+        status: 502,
+        code: "GITHUB_WEBHOOK_ID_MISSING",
+        message: "GitHub did not return a webhook ID for this repository.",
+        data: null,
+      });
+    }
+
     const projectRepo = await prisma.projectRepo.create({
       data: {
         projectId,
         githubIntegrationId: githubIntegration.id,
         repoFullName,
         repoId,
-        webhookId: hookData?.id,
+        webhookId: String(hookData.id),
       },
     });
 
