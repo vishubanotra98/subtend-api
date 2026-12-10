@@ -8,6 +8,7 @@ import {
 } from "../constants/constant.js";
 import { deletionQueue } from "../queue/deletion.queue.js";
 import { activityLogger } from "../utils/activityHandler.js";
+import { isWorkspaceMember } from "../helpers/workspaceAccess.helper.js";
 
 export const fetchWorkspaceController = asyncHandler(
   async (req: Request, res: Response, next: NextFunction) => {
@@ -25,7 +26,10 @@ export const fetchWorkspaceController = asyncHandler(
     const user = await prisma.user.findUnique({
       where: { id: userId },
       select: {
-        workspaces: { include: { workspace: true } },
+        workspaces: {
+          where: { workspace: { deletedAt: null } },
+          include: { workspace: true },
+        },
       },
     });
 
@@ -56,6 +60,15 @@ export const fetchWorkspaceMembers = asyncHandler(
         status: 400,
         code: "MISSING_FIELDS",
         message: "workspaceId is required",
+      });
+    }
+
+    if (!(await isWorkspaceMember(req.userId, workspaceId))) {
+      return res.status(403).json({
+        success: false,
+        status: 403,
+        code: "WORKSPACE_ACCESS_DENIED",
+        message: "You do not have access to this workspace.",
       });
     }
 
@@ -171,6 +184,15 @@ export const fetchTeamProjectController = asyncHandler(
         status: 400,
         code: "INVALID_WORKSPACE_ID",
         message: "Invalid or missing workspaceId",
+      });
+    }
+
+    if (!(await isWorkspaceMember(req.userId, workspaceId))) {
+      return res.status(403).json({
+        success: false,
+        status: 403,
+        code: "WORKSPACE_ACCESS_DENIED",
+        message: "You do not have access to this workspace.",
       });
     }
 
@@ -348,6 +370,15 @@ export const fetchProjectByIdController = asyncHandler(
       });
     }
 
+    if (!(await isWorkspaceMember(req.userId, project.team.workspaceId))) {
+      return res.status(403).json({
+        success: false,
+        status: 403,
+        code: "WORKSPACE_ACCESS_DENIED",
+        message: "You do not have access to this workspace.",
+      });
+    }
+
     return res.status(200).json({
       success: true,
       status: 201,
@@ -403,6 +434,15 @@ export const fetchStatusController = asyncHandler(
       });
     }
 
+    if (!(await isWorkspaceMember(req.userId, workspaceId))) {
+      return res.status(403).json({
+        success: false,
+        status: 403,
+        code: "WORKSPACE_ACCESS_DENIED",
+        message: "You do not have access to this workspace.",
+      });
+    }
+
     const workspace = await prisma.workspace.findUnique({
       where: { id: workspaceId },
     });
@@ -421,7 +461,7 @@ export const fetchStatusController = asyncHandler(
         where: { workspaceId },
         include: {
           _count: {
-            select: { issues: true },
+            select: { issues: { where: { deletedAt: null } } },
           },
         },
       });
@@ -430,7 +470,7 @@ export const fetchStatusController = asyncHandler(
         where: { workspaceId },
         include: {
           _count: {
-            select: { issues: { where: { projectId } } },
+            select: { issues: { where: { projectId, deletedAt: null } } },
           },
         },
       });
@@ -461,8 +501,22 @@ export const fetchProjectsController = asyncHandler(
       });
     }
 
+    if (!(await isWorkspaceMember(req.userId, workspaceId))) {
+      return res.status(403).json({
+        success: false,
+        status: 403,
+        code: "WORKSPACE_ACCESS_DENIED",
+        message: "You do not have access to this workspace.",
+      });
+    }
+
     const projects = await prisma.project.findMany({
-      where: { team: { workspace: { id: workspaceId } }, deletedAt: null },
+      where: {
+        team: {
+          is: { workspace: { is: { id: workspaceId, deletedAt: null } }, deletedAt: null },
+        },
+        deletedAt: null,
+      },
     });
 
     if (!projects) {

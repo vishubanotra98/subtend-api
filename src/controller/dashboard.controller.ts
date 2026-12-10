@@ -69,6 +69,7 @@ export const dashboardAttentionController = asyncHandler(
 
     const issues = await prisma.issue.findMany({
       where: {
+        deletedAt: null,
         project: {
           team: {
             workspaceId,
@@ -151,14 +152,38 @@ export const getCompletedTasksCount = asyncHandler(
 
     const startDate = dayjs().subtract(6, "day").startOf("day").toDate();
 
-    const completedTasks = await prisma.issue.findMany({
-      where: {
-        project: { team: { workspaceId } },
-        statusId,
-        createdAt: { gte: startDate },
-        deletedAt: null,
+    const workspace = await prisma.workspace.findUnique({
+      where: { id: workspaceId, deletedAt: null },
+      select: {
+        id: true,
+        members: { where: { userId: req.userId }, select: { userId: true } },
       },
-      select: { createdAt: true },
+    });
+
+    if (!workspace) {
+      return res.status(404).json({
+        success: false,
+        status: 404,
+        code: "WORKSPACE_NOT_FOUND",
+        message: "Workspace does not exist.",
+      });
+    }
+    if (!workspace.members.length) {
+      return res.status(403).json({
+        success: false,
+        status: 403,
+        code: "WORKSPACE_ACCESS_DENIED",
+        message: "You do not have access to this workspace.",
+      });
+    }
+
+    const completionActivities = await prisma.activity.findMany({
+      where: {
+        workspaceId,
+        action: "STATUS_CHANGED",
+        created_at: { gte: startDate },
+      },
+      select: { created_at: true, afterState: true },
     });
 
     const last7Days = Array.from({ length: 7 }).map((_, i) => {
@@ -170,8 +195,12 @@ export const getCompletedTasksCount = asyncHandler(
       };
     });
 
-    completedTasks.forEach((activity) => {
-      const activityDate = dayjs(activity.createdAt).format("YYYY-MM-DD");
+    completionActivities.forEach((activity) => {
+      const newStatus = activity.afterState as {
+        status?: { id?: string };
+      } | null;
+      if (newStatus?.status?.id !== statusId) return;
+      const activityDate = dayjs(activity.created_at).format("YYYY-MM-DD");
       const dayIndex = last7Days.findIndex((d) => d.date === activityDate);
       if (dayIndex !== -1) {
         last7Days[dayIndex].count += 1;
@@ -201,9 +230,26 @@ export const fetchActivityController = asyncHandler(
       });
     }
 
+    const membership = await prisma.workspaceMembers.findUnique({
+      where: {
+        userId_workspaceId: { userId: req.userId!, workspaceId },
+      },
+      select: { userId: true },
+    });
+
+    if (!membership) {
+      return res.status(403).json({
+        success: false,
+        status: 403,
+        code: "WORKSPACE_ACCESS_DENIED",
+        message: "You do not have access to this workspace.",
+      });
+    }
+
     const activities = await prisma.activity.findMany({
       where: { workspaceId },
       orderBy: { created_at: "desc" },
+      take: 50,
     });
 
     return res.status(200).json({
@@ -245,14 +291,22 @@ export const dashboardCountController = asyncHandler(
       });
     }
 
-    const statusList = workspace.statuses;
-    const isBlockedId = statusList.find((st) => st.isBlocked);
-    const isInProgressId = statusList.find((st) => st.isInProgress);
-    const isInitialId = statusList.find((st) => st.isInitial);
-    const isCompletedId = statusList.find((st) => st.isCompleted);
-    const isCancelledId = statusList.find((st) => st.isCancelled);
-    const isInReviewId = statusList.find((st) => st.isInReview);
+    const membership = await prisma.workspaceMembers.findUnique({
+      where: {
+        userId_workspaceId: { userId: req.userId!, workspaceId },
+      },
+      select: { userId: true },
+    });
+    if (!membership) {
+      return res.status(403).json({
+        success: false,
+        status: 403,
+        code: "WORKSPACE_ACCESS_DENIED",
+        message: "You do not have access to this workspace.",
+      });
+    }
 
+    const statusList = workspace.statuses;
     const teamCount = await prisma.team.count({
       where: { workspaceId, deletedAt: null },
     });
@@ -273,22 +327,11 @@ export const dashboardCountController = asyncHandler(
         deletedAt: null,
         project: {
           is: {
+            deletedAt: null,
             team: {
-              workspace: {
-                id: workspaceId,
-              },
+              is: { workspaceId, deletedAt: null },
             },
           },
-        },
-        statusId: {
-          in: [
-            isBlockedId?.id,
-            isInProgressId?.id,
-            isInitialId?.id,
-            isCompletedId?.id,
-            isInReviewId?.id,
-            isCancelledId?.id,
-          ].filter(Boolean),
         },
       },
       _count: {
@@ -303,8 +346,8 @@ export const dashboardCountController = asyncHandler(
       isBlocked: status?.isBlocked,
       isCancelled: status?.isCancelled,
       isCompleted: status?.isCompleted,
-      isDefault: status?.isCompleted,
-      isInProgress: status?.isDefault,
+      isDefault: status?.isDefault,
+      isInProgress: status?.isInProgress,
       isInReview: status?.isInReview,
       isInitial: status?.isInitial,
 
