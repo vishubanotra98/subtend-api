@@ -25,9 +25,6 @@ export const issueTokens = async (
 ) => {
   const payload = { user_id: userId, email };
 
-  const access_token = jwt.sign(payload, ACCESS_TOKEN_SECRET, {
-    expiresIn: "15m",
-  });
   const refresh_token = jwt.sign(payload, REFRESH_TOKEN_SECRET, {
     expiresIn: "30d",
   });
@@ -45,7 +42,7 @@ export const issueTokens = async (
     },
   });
 
-  res.cookie("access_token", access_token, cookieOptions(15 * 60 * 1000));
+  const access_token = issueAccessToken(res, userId, email);
   res.cookie(
     "refresh_token",
     refresh_token,
@@ -53,4 +50,18 @@ export const issueTokens = async (
   );
 
   return { access_token, refresh_token };
+};
+
+export const issueAccessToken = (
+  res: Response,
+  userId: string,
+  email: string,
+) => {
+  const access_token = jwt.sign(
+    { user_id: userId, email },
+    ACCESS_TOKEN_SECRET,
+    { expiresIn: "15m" },
+  );
+  res.cookie("access_token", access_token, cookieOptions(15 * 60 * 1000));
+  return access_token;
 };
