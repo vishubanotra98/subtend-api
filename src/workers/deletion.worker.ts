@@ -3,6 +3,10 @@ import { Job, Worker } from "bullmq";
 import { DELETION_JOBS } from "../constants/constant.js";
 import { connection } from "../config/redis.js";
 import { prisma } from "../lib/prisma.js";
+import {
+  permanentlyDeleteProject,
+  permanentlyDeleteTeam,
+} from "../utils/permanentDeletion.js";
 
 const deletionWorker = new Worker(
   "deletionQueue",
@@ -31,9 +35,7 @@ const deletionWorker = new Worker(
           return;
         }
 
-        await prisma.team.delete({
-          where: { id: teamId },
-        });
+        await permanentlyDeleteTeam(teamId);
 
         break;
 
@@ -60,11 +62,7 @@ const deletionWorker = new Worker(
           return;
         }
 
-        await prisma.project.delete({
-          where: {
-            id: projectId,
-          },
-        });
+        await permanentlyDeleteProject(projectId);
 
         break;
       }

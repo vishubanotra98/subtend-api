@@ -8,6 +8,10 @@ import {
 } from "../constants/constant.js";
 import { deletionQueue } from "../queue/deletion.queue.js";
 import { activityLogger } from "../utils/activityHandler.js";
+import {
+  permanentlyDeleteProject,
+  permanentlyDeleteTeam,
+} from "../utils/permanentDeletion.js";
 import { isWorkspaceMember } from "../helpers/workspaceAccess.helper.js";
 
 export const fetchWorkspaceController = asyncHandler(
@@ -1058,11 +1062,7 @@ export const permanentlyDeleteProjectController = asyncHandler(
       });
     }
 
-    await prisma.project.delete({
-      where: {
-        id: projectId,
-      },
-    });
+    await permanentlyDeleteProject(projectId);
 
     return res.status(200).json({
       success: true,
@@ -1114,11 +1114,7 @@ export const permanentlyDeleteTeamController = asyncHandler(
       });
     }
 
-    await prisma.team.delete({
-      where: {
-        id: teamId,
-      },
-    });
+    await permanentlyDeleteTeam(teamId);
 
     return res.status(200).json({
       success: true,
