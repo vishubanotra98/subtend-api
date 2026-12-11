@@ -312,6 +312,8 @@ export const createIssueController = asyncHandler(
       console.error("Activity log failed:", err),
     );
 
+    broadcastToWorkspace(workspaceId, "ISSUE_CREATED", issue);
+
     return res.status(201).json({
       success: true,
       status: 201,
@@ -662,6 +664,8 @@ export const editIssueController = asyncHandler(
 
     const activityLogs = await Promise.all(activities);
 
+    broadcastToWorkspace(workspaceId, "ISSUE_UPDATED", updatedIssue);
+
     return res.status(200).json({
       success: true,
       status: 200,
@@ -822,6 +826,11 @@ export const deleteIssueController = asyncHandler(
     activityLogger(loggerData).catch((err) =>
       console.error("Activity log failed:", err),
     );
+
+    broadcastToWorkspace(workspaceId, "ISSUE_DELETED", {
+      id: issue.id,
+      projectId: issue.projectId,
+    });
 
     return res.status(200).json({
       success: true,
